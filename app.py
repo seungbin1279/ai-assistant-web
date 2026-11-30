@@ -1,6 +1,6 @@
-import io
 import json
 import os
+import tempfile
 import uuid
 
 import gradio as gr
@@ -11,7 +11,6 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from openai import OpenAI
-from PIL import Image
 from scipy.optimize import curve_fit
 from sklearn.linear_model import LinearRegression
 from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
@@ -54,7 +53,6 @@ def _fit_auto_mpg_models():
     X = df[["weight"]]
     y = df["mpg"]
 
-    # 1. 선형회귀
     linear_model = LinearRegression()
     linear_model.fit(X, y)
     y_pred_linear = linear_model.predict(X)
@@ -65,7 +63,6 @@ def _fit_auto_mpg_models():
     linear_rmse = float(np.sqrt(mean_squared_error(y, y_pred_linear)))
     linear_mae = float(mean_absolute_error(y, y_pred_linear))
 
-    # 2. 비선형회귀
     params, _ = curve_fit(
         _nonlinear_curve,
         df["weight"],
@@ -111,7 +108,7 @@ def _create_nonlinear_plot(
     summary: dict,
     target_weight: float | None = None,
     pred_nonlin: float | None = None,
-) -> Image.Image:
+) -> str:
     fig, ax = plt.subplots(figsize=(7.5, 4.2), dpi=110)
 
     ax.scatter(
@@ -164,15 +161,13 @@ def _create_nonlinear_plot(
     ax.legend(loc="best", fontsize=8.5)
     fig.tight_layout()
 
-    buf = io.BytesIO()
-    fig.savefig(buf, format="png")
+    out_path = os.path.join(tempfile.gettempdir(), f"auto_mpg_{uuid.uuid4().hex[:8]}.png")
+    fig.savefig(out_path, format="png")
     plt.close(fig)
-    buf.seek(0)
-    return Image.open(buf).copy()
+    return out_path
 
 
-def analyze_auto_mpg(target_weight: float | None = None) -> tuple[str, Image.Image | None]:
-    """UCI Auto MPG 데이터셋으로 선형회귀 및 비선형회귀를 수행하고, 선택적으로 특정 Weight의 MPG를 예측하며 그래프를 생성합니다."""
+def analyze_auto_mpg(target_weight: float | None = None) -> tuple[str, str | None]:
     try:
         df, summary = _fit_auto_mpg_models()
         pred_nonlin_val = None
@@ -190,13 +185,13 @@ def analyze_auto_mpg(target_weight: float | None = None) -> tuple[str, Image.Ima
                 "nonlinear_predicted_mpg": round(pred_nonlin_val, 4),
             }
 
-        plot_img = _create_nonlinear_plot(
+        plot_path = _create_nonlinear_plot(
             df=df,
             summary=summary,
             target_weight=float(target_weight) if target_weight is not None else None,
             pred_nonlin=pred_nonlin_val,
         )
-        return json.dumps(summary, ensure_ascii=False), plot_img
+        return json.dumps(summary, ensure_ascii=False), plot_path
     except Exception as e:
         return json.dumps({"error": str(e)}, ensure_ascii=False), None
 
@@ -264,7 +259,7 @@ def get_or_create_chat(chat_id: str | None) -> tuple[str, dict]:
     return create_new_chat()
 
 
-def run_llm_turn(chat_data: dict, user_message: str) -> tuple[str, Image.Image | None]:
+def run_llm_turn(chat_data: dict, user_message: str) -> tuple[str, str | None]:
     if not os.environ.get("GROQ_API_KEY"):
         return "GROQ_API_KEY 환경변수가 설정되지 않았습니다.", chat_data.get("latest_plot")
 
@@ -310,9 +305,9 @@ def run_llm_turn(chat_data: dict, user_message: str) -> tuple[str, Image.Image |
             try:
                 args = json.loads(tc.function.arguments or "{}")
                 if fn and tc.function.name == "analyze_auto_mpg":
-                    result, plot_img = fn(**args)
-                    if plot_img is not None:
-                        latest_plot = plot_img
+                    result, plot_path = fn(**args)
+                    if plot_path:
+                        latest_plot = plot_path
                 elif fn:
                     result = fn(**args)
                 else:
@@ -347,7 +342,7 @@ def send_message(user_message: str, current_chat_id: str | None):
         short_title = clean_msg.replace("\n", " ")
         data["title"] = short_title[:18] + ("..." if len(short_title) > 18 else "")
 
-    reply, plot_img = run_llm_turn(data, clean_msg)
+    reply, plot_path = run_llm_turn(data, clean_msg)
 
     data["ui_history"].append({"role": "user", "content": clean_msg})
     data["ui_history"].append({"role": "assistant", "content": reply})
@@ -357,7 +352,7 @@ def send_message(user_message: str, current_chat_id: str | None):
         list(data["ui_history"]),
         cid,
         gr.update(choices=get_sidebar_choices(), value=cid),
-        plot_img,
+        plot_path,
     )
 
 
@@ -435,11 +430,7 @@ CUSTOM_CSS = """
 
 initial_cid, _ = create_new_chat()
 
-with gr.Blocks(
-    title="LLM 기반 자동 데이터분석 시스템",
-    theme=sky_theme,
-    css=CUSTOM_CSS,
-) as demo:
+with gr.Blocks(title="LLM 기반 자동 데이터분석 시스템") as demo:
     current_chat_state = gr.State(value=initial_cid)
 
     gr.HTML(
@@ -491,7 +482,7 @@ with gr.Blocks(
 
             plot_output = gr.Image(
                 label="비선형회귀 분석 그래프",
-                type="pil",
+                type="filepath",
                 interactive=False,
             )
 
@@ -532,4 +523,6 @@ if __name__ == "__main__":
     demo.launch(
         server_name="0.0.0.0",
         server_port=port,
+        theme=sky_theme,
+        css=CUSTOM_CSS,
     )
