@@ -210,8 +210,8 @@ TOOLS = [
                 "type": "object",
                 "properties": {
                     "target_weight": {
-                        "type": "number",
-                        "description": "연비(MPG)를 예측할 차량 무게(Weight). 특정 무게 예측이 필요 없으면 생략 가능.",
+                        "type": ["number", "null"],
+                        "description": "연비(MPG)를 예측할 차량 무게(Weight). 특정 무게 예측이 필요 없으면 null 또는 생략 가능.",
                     }
                 },
                 "required": [],
