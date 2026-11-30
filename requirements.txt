@@ -1,0 +1,6 @@
+gradio
+openai
+pandas
+numpy
+scikit-learn
+scipy
