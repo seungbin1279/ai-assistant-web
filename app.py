@@ -273,4 +273,263 @@ def run_llm_turn(chat_data: dict, user_message: str) -> tuple[str, Image.Image |
     latest_plot = chat_data.get("latest_plot")
 
     while True:
-        res = client.chat.completions.
+        res = client.chat.completions.create(
+            model=MODEL_NAME,
+            messages=messages,
+            tools=TOOLS,
+            tool_choice="auto",
+        )
+        msg = res.choices[0].message
+
+        if not msg.tool_calls:
+            reply = msg.content or ""
+            messages.append({"role": "assistant", "content": reply})
+            chat_data["latest_plot"] = latest_plot
+            return reply, latest_plot
+
+        messages.append(
+            {
+                "role": "assistant",
+                "content": msg.content or "",
+                "tool_calls": [
+                    {
+                        "id": tc.id,
+                        "type": "function",
+                        "function": {
+                            "name": tc.function.name,
+                            "arguments": tc.function.arguments,
+                        },
+                    }
+                    for tc in msg.tool_calls
+                ],
+            }
+        )
+
+        for tc in msg.tool_calls:
+            fn = FUNCTIONS.get(tc.function.name)
+            try:
+                args = json.loads(tc.function.arguments or "{}")
+                if fn and tc.function.name == "analyze_auto_mpg":
+                    result, plot_img = fn(**args)
+                    if plot_img is not None:
+                        latest_plot = plot_img
+                elif fn:
+                    result = fn(**args)
+                else:
+                    result = json.dumps({"error": "등록되지 않은 도구입니다."}, ensure_ascii=False)
+            except Exception as e:
+                result = json.dumps({"error": str(e)}, ensure_ascii=False)
+
+            messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": tc.id,
+                    "content": result,
+                }
+            )
+
+
+def send_message(user_message: str, current_chat_id: str | None):
+    cid, data = get_or_create_chat(current_chat_id)
+
+    if not user_message or not user_message.strip():
+        return (
+            "",
+            list(data["ui_history"]),
+            cid,
+            gr.update(choices=get_sidebar_choices(), value=cid),
+            data.get("latest_plot"),
+        )
+
+    clean_msg = user_message.strip()
+
+    if data["title"] == "새 데이터 분석":
+        short_title = clean_msg.replace("\n", " ")
+        data["title"] = short_title[:18] + ("..." if len(short_title) > 18 else "")
+
+    reply, plot_img = run_llm_turn(data, clean_msg)
+
+    data["ui_history"].append({"role": "user", "content": clean_msg})
+    data["ui_history"].append({"role": "assistant", "content": reply})
+
+    return (
+        "",
+        list(data["ui_history"]),
+        cid,
+        gr.update(choices=get_sidebar_choices(), value=cid),
+        plot_img,
+    )
+
+
+def start_new_chat():
+    cid, data = create_new_chat()
+    return (
+        list(data["ui_history"]),
+        cid,
+        gr.update(choices=get_sidebar_choices(), value=cid),
+        None,
+    )
+
+
+def select_chat(selected_id: str | None, current_chat_id: str | None):
+    if not selected_id or selected_id not in chat_store:
+        cid, data = get_or_create_chat(current_chat_id)
+        return list(data["ui_history"]), cid, data.get("latest_plot")
+    data = chat_store[selected_id]
+    return list(data["ui_history"]), selected_id, data.get("latest_plot")
+
+
+def delete_current_chat(current_chat_id: str | None):
+    if current_chat_id and current_chat_id in chat_store:
+        del chat_store[current_chat_id]
+
+    if chat_store:
+        next_cid = next(reversed(chat_store))
+        next_data = chat_store[next_cid]
+    else:
+        next_cid, next_data = create_new_chat()
+
+    return (
+        list(next_data["ui_history"]),
+        next_cid,
+        gr.update(choices=get_sidebar_choices(), value=next_cid),
+        next_data.get("latest_plot"),
+    )
+
+
+def clear_all_chats():
+    chat_store.clear()
+    new_cid, new_data = create_new_chat()
+    return (
+        list(new_data["ui_history"]),
+        new_cid,
+        gr.update(choices=get_sidebar_choices(), value=new_cid),
+        None,
+    )
+
+
+sky_theme = gr.themes.Soft(
+    primary_hue=gr.themes.colors.sky,
+    secondary_hue=gr.themes.colors.blue,
+)
+
+CUSTOM_CSS = """
+.header-banner {
+    background: linear-gradient(135deg, #e0f2fe 0%, #bae6fd 100%);
+    border: 1px solid #7dd3fc;
+    border-radius: 12px;
+    padding: 18px 22px;
+    margin-bottom: 12px;
+}
+.header-banner h1 {
+    color: #0369a1;
+    margin: 0 0 6px 0;
+    font-size: 1.55rem;
+}
+.header-banner p {
+    color: #0c4a6e;
+    margin: 0;
+    font-size: 0.95rem;
+}
+"""
+
+initial_cid, _ = create_new_chat()
+
+with gr.Blocks(
+    title="LLM 기반 자동 데이터분석 시스템",
+    theme=sky_theme,
+    css=CUSTOM_CSS,
+) as demo:
+    current_chat_state = gr.State(value=initial_cid)
+
+    gr.HTML(
+        """
+        <div class="header-banner">
+            <h1>LLM 기반 자동 데이터분석 시스템</h1>
+            <p>멀티턴 대화 기억과 실시간 함수 호출(Tool Calling)을 결합해 복잡한 분석 작업을 대화로 처리합니다.</p>
+        </div>
+        """
+    )
+
+    with gr.Row():
+        with gr.Column(scale=1, min_width=240):
+            new_chat_btn = gr.Button("+ 새 대화 시작", variant="primary")
+            with gr.Row():
+                delete_chat_btn = gr.Button("현재 대화 삭제", variant="secondary", size="sm")
+                clear_all_btn = gr.Button("전체 삭제", variant="stop", size="sm")
+
+            gr.Markdown("### 대화 기록")
+            chat_list = gr.Radio(
+                choices=get_sidebar_choices(),
+                value=initial_cid,
+                label="저장된 대화 목록",
+                interactive=True,
+            )
+
+        with gr.Column(scale=4):
+            chatbot = gr.Chatbot(
+                label="분석 어시스턴트",
+                height=440,
+            )
+            with gr.Row():
+                msg_input = gr.Textbox(
+                    placeholder="Auto MPG 분석이나 비선형회귀 그래프를 요청해 보세요... (예: 무게 3000 비선형회귀 그래프 그려줘)",
+                    show_label=False,
+                    scale=8,
+                )
+                send_btn = gr.Button("전송", variant="primary", scale=1)
+
+            gr.Examples(
+                examples=[
+                    "Auto MPG 데이터로 선형회귀랑 비선형회귀 성능 비교하고 그래프 그려줘",
+                    "무게(Weight)가 3000일 때 연비(MPG) 예측하고 비선형회귀 그래프 보여줘",
+                    "방금 비선형회귀 예측값 기억해? 그거랑 선형회귀 차이 알려줘",
+                ],
+                inputs=msg_input,
+                label="빠른 테스트 예시",
+            )
+
+            plot_output = gr.Image(
+                label="비선형회귀 분석 그래프",
+                type="pil",
+                interactive=False,
+            )
+
+    send_btn.click(
+        fn=send_message,
+        inputs=[msg_input, current_chat_state],
+        outputs=[msg_input, chatbot, current_chat_state, chat_list, plot_output],
+    )
+    msg_input.submit(
+        fn=send_message,
+        inputs=[msg_input, current_chat_state],
+        outputs=[msg_input, chatbot, current_chat_state, chat_list, plot_output],
+    )
+    new_chat_btn.click(
+        fn=start_new_chat,
+        inputs=[],
+        outputs=[chatbot, current_chat_state, chat_list, plot_output],
+    )
+    delete_chat_btn.click(
+        fn=delete_current_chat,
+        inputs=[current_chat_state],
+        outputs=[chatbot, current_chat_state, chat_list, plot_output],
+    )
+    clear_all_btn.click(
+        fn=clear_all_chats,
+        inputs=[],
+        outputs=[chatbot, current_chat_state, chat_list, plot_output],
+    )
+    chat_list.change(
+        fn=select_chat,
+        inputs=[chat_list, current_chat_state],
+        outputs=[chatbot, current_chat_state, plot_output],
+    )
+
+port = int(os.environ.get("PORT", 7860))
+
+if __name__ == "__main__":
+    demo.launch(
+        server_name="0.0.0.0",
+        server_port=port,
+    )
